@@ -1,0 +1,178 @@
+name: Build and Sign Windows MSIX
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'App version (e.g. 0.2.0.0 or 0.2.0)'
+        required: false
+        default: '0.2.0.0'
+      publish_release:
+        description: 'Publish signed MSIX to GitHub Release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build-and-sign-msix:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Resolve version and apply SignPath Publisher to manifest
+        id: meta
+        shell: pwsh
+        run: |
+          $raw = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } else {
+            "${{ github.event.inputs.version }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = "0.2.0.0" }
+          $clean = $raw.Trim().TrimStart('v', 'V')
+          $parts = $clean.Split('.')
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $msixVersion = ($parts[0..3] -join '.')
+          $semVer = ($parts[0..2] -join '.')
+
+          $tagName = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } else {
+            "v$semVer"
+          }
+          "msix_version=$msixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "semver=$semVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $publisher = "${{ vars.MSIX_PUBLISHER }}"
+          if ([string]::IsNullOrWhiteSpace($publisher)) {
+            $publisher = "CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US"
+          }
+
+          $manifestPath = "src/Xperience.App/Package.appxmanifest"
+          [xml]$manifest = Get-Content $manifestPath -Raw -Encoding utf8
+          $manifest.Package.Identity.Version = $msixVersion
+          $manifest.Package.Identity.Publisher = $publisher
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $writerSettings = New-Object System.Xml.XmlWriterSettings
+          $writerSettings.Indent = $true
+          $writerSettings.Encoding = $utf8NoBom
+          $writer = [System.Xml.XmlWriter]::Create((Resolve-Path $manifestPath), $writerSettings)
+          $manifest.Save($writer)
+          $writer.Close()
+
+          $csprojPath = "src/Xperience.App/Xperience.App.csproj"
+          $csproj = Get-Content $csprojPath -Raw -Encoding utf8
+          $csproj = $csproj -replace '<Version>[^<]*</Version>', "<Version>$msixVersion</Version>"
+          $csproj = $csproj -replace '<AssemblyVersion>[^<]*</AssemblyVersion>', "<AssemblyVersion>$msixVersion</AssemblyVersion>"
+          $csproj = $csproj -replace '<FileVersion>[^<]*</FileVersion>', "<FileVersion>$msixVersion</FileVersion>"
+          $csproj = $csproj -replace '<InformationalVersion>[^<]*</InformationalVersion>', "<InformationalVersion>$msixVersion</InformationalVersion>"
+          [System.IO.File]::WriteAllText((Resolve-Path $csprojPath), $csproj, $utf8NoBom)
+
+          Write-Host "Resolved MSIX version: $msixVersion (SemVer: $semVer)"
+          Write-Host "Using Publisher: $publisher"
+
+      - name: Run unit tests
+        run: dotnet test tests/Xperience.Core.Tests/Xperience.Core.Tests.csproj -c Release --verbosity minimal
+
+      - name: Build unsigned x64 MSIX package
+        run: |
+          New-Item -ItemType Directory -Path "${{ github.workspace }}\artifacts\pkg" -Force | Out-Null
+          msbuild src/Xperience.App/Xperience.App.csproj `
+            /restore `
+            /t:Rebuild `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:RuntimeIdentifier=win-x64 `
+            /p:WindowsPackageType=MSIX `
+            /p:GenerateAppxPackageOnBuild=true `
+            /p:AppxBundle=Never `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:AppxPackageSigningEnabled=false `
+            /p:AppxPackageDir="${{ github.workspace }}\artifacts\pkg\\" `
+            /v:minimal
+
+      - name: Stage unsigned MSIX artifact
+        shell: pwsh
+        run: |
+          $msix = Get-ChildItem -Path "artifacts/pkg" -Recurse -Filter "*.msix" | Select-Object -First 1
+          if (-not $msix) {
+            throw "No .msix package was produced under artifacts/pkg"
+          }
+          $destName = "XperienceMusicPlayer-${{ steps.meta.outputs.msix_version }}-win-x64.msix"
+          Copy-Item $msix.FullName -Destination "artifacts/$destName" -Force
+          Write-Host "Staged unsigned MSIX: artifacts/$destName ($($msix.Length) bytes)"
+
+      - name: Upload unsigned MSIX artifact for SignPath
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-msix
+          path: artifacts/*.msix
+          if-no-files-found: error
+
+      - name: Sign MSIX with SignPath Foundation
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+        id: signpath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'xperience-player-windows' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-artifacts
+
+      - name: Generate SHA256SUMS.txt for auto-updater
+        if: ${{ steps.signpath.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "signed-artifacts" -Filter "*.msix"
+          if (-not $files) {
+            throw "SignPath did not output any signed .msix file in signed-artifacts/"
+          }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $lines | Out-File -FilePath "signed-artifacts/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "signed-artifacts/SHA256SUMS.txt"
+
+      - name: Upload signed MSIX workflow artifact
+        if: ${{ steps.signpath.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-msix
+          path: |
+            signed-artifacts/*.msix
+            signed-artifacts/SHA256SUMS.txt
+
+      - name: Publish signed MSIX to GitHub Release
+        if: ${{ steps.signpath.outcome == 'success' && (github.ref_type == 'tag' || inputs.publish_release == true) }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          generate_release_notes: true
+          files: |
+            signed-artifacts/*.msix
+            signed-artifacts/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
