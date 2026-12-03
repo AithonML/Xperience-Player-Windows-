@@ -4,11 +4,11 @@ A modern, open-source **WinUI 3** music player for Windows 11/10 (x64) featuring
 
 ## Download
 
-Official Windows x64 MSIX installers are published on **[GitHub Releases](https://github.com/AithonML/Xperience-Player-Windows-/releases)** with SHA-256 verification (`SHA256SUMS.txt`).
+Official Windows x64 MSIX installers are published on **[GitHub Releases](https://github.com/AithonML/Xperience-Player-Windows-/releases)** with SHA-256 verification (`SHA256SUMS.txt`). While we work on certificates, please use the .exe versions.
 
 ### Code Signing Policy
 
-Free code signing provided by [SignPath.io](https://signpath.io/), using a certificate by [SignPath Foundation](https://signpath.org/).
+Free code signing provided by [SignPath.io](https://signpath.io/), using a certificate by [SignPath Foundation](https://signpath.org/).--(Not available yet)--
 
 - **Maintainers / Reviewers**: [AithonML](https://github.com/AithonML)
 - **Build System**: Automated builds via [GitHub Actions](./.github/workflows/release-msix.yml)
